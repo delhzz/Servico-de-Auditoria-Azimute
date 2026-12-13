@@ -105,7 +105,7 @@ func ramoExecucao(ctx context.Context, cfg config.Config, filtros dominio.Regras
 	// Grupo novo começa do FIM do tópico: subir o executor pela primeira vez
 	// não pode reexecutar o histórico inteiro. (Auditoria e projeção começam do
 	// início, porque precisam registrar tudo o que o tópico guarda.)
-	return rodarJuntas(ctx, leitoresAPartirDe(cfg, cfg.KafkaGrupoExecucao, kafka.LastOffset, execucaoFiltrada, log)...)
+	return rodarJuntas(ctx, leitoresAPartirDe(cfg, cfg.KafkaGrupoExecutor, kafka.LastOffset, execucaoFiltrada, log)...)
 }
 
 // ramoPublicacao: a API do gatilho, que coloca ações no tópico. Servidor e
@@ -141,7 +141,7 @@ func ramoGravacao(ctx context.Context, cfg config.Config, catalogo dominio.Catal
 		distribuicao.NovoDistribuidorEmLog(log), // trocar pelo canal real de entrega
 		catalogo,
 	)
-	return rodarJuntas(ctx, leitores(cfg, cfg.KafkaGrupo, gravacao, log)...)
+	return rodarJuntas(ctx, leitores(cfg, cfg.KafkaGrupoGravacao, gravacao, log)...)
 }
 
 // ramoLeitura: conecta no Mongo (insistindo) e roda os leitores do grupo de
@@ -172,7 +172,7 @@ func ramoLeitura(ctx context.Context, cfg config.Config, catalogo dominio.Catalo
 	projecao := service.NovoProcessador(m.acoes, distribuicao.Ignorar{}, catalogo)
 	api := handlers.NovaAPI(service.NovaConsulta(m.acoes), cfg.TokenServico, log)
 
-	tarefas := leitores(cfg, cfg.KafkaGrupoProjecao, projecao, log)
+	tarefas := leitores(cfg, cfg.KafkaGrupoConsulta, projecao, log)
 	tarefas = append(tarefas, func(ctx context.Context) error {
 		return handlers.RodarServidor(ctx, cfg.HTTPEndereco, api, log)
 	})

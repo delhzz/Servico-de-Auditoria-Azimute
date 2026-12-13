@@ -14,9 +14,9 @@ import (
 type Config struct {
 	KafkaBrokers       []string // ex.: "kafka1:9092,kafka2:9092"
 	KafkaTopico        string
-	KafkaGrupo         string // consumer group da gravação (Cassandra + distribuição)
-	KafkaGrupoProjecao string // consumer group da projeção de leitura (Mongo)
-	KafkaGrupoExecucao string // consumer group do executor (filtra e executa)
+	KafkaGrupoGravacao string // consumer group da gravação (Cassandra + distribuição)
+	KafkaGrupoConsulta string // consumer group da consulta (cópia de leitura no Mongo)
+	KafkaGrupoExecutor string // consumer group do executor (filtra e executa)
 	// KafkaConsumidores: quantos leitores por consumer group. O Kafka entrega
 	// cada partição a UM leitor do grupo, então o ideal é igual ao número de
 	// partições do tópico (3 no local). Mais que isso, os extras ficam parados.
@@ -91,9 +91,9 @@ func Carregar() Config {
 	return Config{
 		KafkaBrokers:       lista(ler("KAFKA_BROKERS", "localhost:9092,localhost:9094")),
 		KafkaTopico:        ler("KAFKA_TOPICO", "azimute.mensagens"),
-		KafkaGrupo:         ler("KAFKA_GRUPO", "servico-auditoria"),
-		KafkaGrupoProjecao: ler("KAFKA_GRUPO_PROJECAO", "servico-auditoria-projecao"),
-		KafkaGrupoExecucao: ler("KAFKA_GRUPO_EXECUCAO", "servico-auditoria-execucao"),
+		KafkaGrupoGravacao: ler("KAFKA_GRUPO_GRAVACAO", "servico-auditoria-gravacao"),
+		KafkaGrupoConsulta: ler("KAFKA_GRUPO_CONSULTA", "servico-auditoria-consulta"),
+		KafkaGrupoExecutor: ler("KAFKA_GRUPO_EXECUTOR", "servico-auditoria-executor"),
 		KafkaConsumidores:  inteiro(ler("KAFKA_CONSUMIDORES", "3")),
 
 		CassandraHosts:    lista(ler("CASSANDRA_HOSTS", "localhost")),

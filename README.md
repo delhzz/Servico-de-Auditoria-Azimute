@@ -12,13 +12,13 @@ Consome as mensagens que o gerenciador de processos (Azimute) e os demais servi�
 ## Como funciona
 
 ```
-gerenciador ──────────────┐          ┌── grupo "servico-auditoria" ──────────▶ audita no Cassandra
+gerenciador ──────────────┐          ┌── grupo "servico-auditoria-gravacao" ─▶ audita no Cassandra
  (saída da auditoria)     │          │                                          + distribui (se o catálogo mandar)
-                          ├─▶ Kafka ─┼── grupo "servico-auditoria-projecao" ─▶ grava no Mongo ──▶ API interna de consulta
+                          ├─▶ Kafka ─┼── grupo "servico-auditoria-consulta" ──▶ grava no Mongo ──▶ API interna de consulta
 POST :8081/api/v1/acoes ──┘  (tópico │                                                              ▲
  (gatilho, opcional)        azimute. │                                 API do gerenciador ──────────┘
                            mensagens)│                                 (auditoria.ler + município do token)
-                                     └── grupo "servico-auditoria-execucao" ─▶ filtros ─▶ executor (por enquanto: log)
+                                     └── grupo "servico-auditoria-executor" ──▶ filtros ─▶ executor (por enquanto: log)
 ```
 
 - **Um tópico só, vários consumer groups.** No Kafka, ler não apaga a mensagem: cada grupo lê o tópico inteiro, no seu ritmo, e guarda a própria posição. O tópico é o registro de tudo, a auditoria grava tudo e o executor lê tudo e escolhe o que executar. Não há cópia para uma segunda fila. Cassandra e Mongo também não precisam se sincronizar: o Kafka é a fonte única.
@@ -154,8 +154,8 @@ Filtros da lista: `usuario_id`, `entidade`, `entidade_id`, `acao`, `com_alerta=t
 
 | Banco | Estrutura | Responde |
 |---|---|---|
-| Cassandra `auditoria` | `historico_por_entidade` | linha do tempo de uma entidade (quem pediu, mexeu, aprovou) |
-| Cassandra `auditoria` | `acoes_por_usuario` | o que um usuário fez num dia |
+| Cassandra `auditoria` | `entity_history` | linha do tempo de uma entidade (quem pediu, mexeu, aprovou) |
+| Cassandra `auditoria` | `user_actions` | o que um usuário fez num dia |
 | Mongo `auditoria` | coleção `historico` | todas as consultas da API (índices com `municipio_id` na frente) |
 
 Schema do Cassandra: `schema/cassandra.cql`. Pode rodar de novo à vontade: as colunas da v2 entram com `ALTER TABLE ... ADD IF NOT EXISTS`. O `municipio_id` fica fora da chave, porque os ids da plataforma são UUID globais.
@@ -305,9 +305,9 @@ A conferência no Cassandra é feita **por partição**. Um `count(*)` com `ALLO
 | `AUDITORIA_TOKEN_SERVICO` | **sem padrão, obrigatória** (mínimo 32 caracteres). O mesmo valor vai na API do gerenciador |
 | `KAFKA_BROKERS` | `localhost:9092,localhost:9094` (produção: o Kafka do Dokploy) |
 | `KAFKA_TOPICO` | `azimute.mensagens` |
-| `KAFKA_GRUPO` | `servico-auditoria` |
-| `KAFKA_GRUPO_PROJECAO` | `servico-auditoria-projecao` |
-| `KAFKA_GRUPO_EXECUCAO` | `servico-auditoria-execucao` |
+| `KAFKA_GRUPO_GRAVACAO` | `servico-auditoria-gravacao` |
+| `KAFKA_GRUPO_CONSULTA` | `servico-auditoria-consulta` |
+| `KAFKA_GRUPO_EXECUTOR` | `servico-auditoria-executor` |
 | `KAFKA_CONSUMIDORES` | `3`: leitores por grupo, de 1 a 32. O ideal é igual ao número de partições do tópico; acima disso, os extras ficam parados |
 | `CASSANDRA_HOSTS` | `localhost` |
 | `CASSANDRA_KEYSPACE` | `auditoria` |
