@@ -74,7 +74,8 @@ func rodar(log *slog.Logger) error {
 	log.Info("filtros de execução carregados", "arquivo", cfg.FiltrosExecucao, "regras", len(filtros))
 
 	log.Info("serviço iniciado", "topico", cfg.KafkaTopico, "brokers", cfg.KafkaBrokers,
-		"leitores_por_grupo", cfg.KafkaConsumidores, "publicacao_ativa", cfg.PublicacaoAtiva())
+		"leitores_por_grupo", cfg.KafkaConsumidores, "consulta_ativa", cfg.ConsultaAtiva(),
+		"publicacao_ativa", cfg.PublicacaoAtiva())
 
 	// DOIS RAMOS INDEPENDENTES, cada um esperando o PRÓPRIO banco. Até a carga
 	// de 23/11/2026 o serviço conectava nos dois bancos antes de tudo: com o
@@ -85,8 +86,12 @@ func rodar(log *slog.Logger) error {
 	// Execução e publicação não usam banco: seguem com qualquer um dos dois fora.
 	ramos := []func(context.Context) error{
 		func(ctx context.Context) error { return ramoGravacao(ctx, cfg, catalogo, log) },
-		func(ctx context.Context) error { return ramoLeitura(ctx, cfg, catalogo, log) },
 		func(ctx context.Context) error { return ramoExecucao(ctx, cfg, filtros, log) },
+	}
+	// MONGO_URI vazia: só o Cassandra grava. Sem cópia no Mongo e sem API de
+	// consulta (nada fica tentando conectar num Mongo que não existe).
+	if cfg.ConsultaAtiva() {
+		ramos = append(ramos, func(ctx context.Context) error { return ramoLeitura(ctx, cfg, catalogo, log) })
 	}
 	if cfg.PublicacaoAtiva() {
 		ramos = append(ramos, func(ctx context.Context) error { return ramoPublicacao(ctx, cfg, log) })

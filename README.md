@@ -302,7 +302,7 @@ A conferência no Cassandra é feita **por partição**. Um `count(*)` com `ALLO
 
 | Variável | Padrão (local) |
 |---|---|
-| `AUDITORIA_TOKEN_SERVICO` | **sem padrão, obrigatória** (mínimo 32 caracteres). O mesmo valor vai na API do gerenciador |
+| `AUDITORIA_TOKEN_SERVICO` | **sem padrão, obrigatória com a consulta ligada** (mínimo 32 caracteres). O mesmo valor vai na API do gerenciador |
 | `KAFKA_BROKERS` | `localhost:9092,localhost:9094` (produção: o Kafka do Dokploy) |
 | `KAFKA_TOPICO` | `azimute.mensagens` |
 | `KAFKA_GRUPO_GRAVACAO` | `servico-auditoria-gravacao` |
@@ -312,7 +312,7 @@ A conferência no Cassandra é feita **por partição**. Um `count(*)` com `ALLO
 | `CASSANDRA_HOSTS` | `localhost` |
 | `CASSANDRA_KEYSPACE` | `auditoria` |
 | `CASSANDRA_USUARIO` / `CASSANDRA_SENHA` | vazio (sem autenticação) |
-| `MONGO_URI` | `mongodb://localhost:27017` |
+| `MONGO_URI` | `mongodb://localhost:27017`. **Definida e vazia** (`MONGO_URI=`) desliga a cópia no Mongo e a API de consulta: só o Cassandra grava |
 | `MONGO_BANCO` | `auditoria` |
 | `HTTP_ENDERECO` | `:8080` |
 | `CATALOGO_ACOES` | `config/acoes.json` (na imagem: `/config/acoes.json`) |

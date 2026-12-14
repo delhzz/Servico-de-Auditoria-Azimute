@@ -1,12 +1,32 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
 
+func TestConsulta_MongoVazioDesliga(t *testing.T) {
+	t.Setenv("MONGO_URI", "")
+	cfg := Carregar()
+	if cfg.ConsultaAtiva() {
+		t.Fatal("MONGO_URI definida e vazia deveria desligar a consulta")
+	}
+	// Sem consulta, o token de serviço não é exigido (a API nem sobe).
+	cfg.TokenServico = ""
+	if err := cfg.Validar(); err != nil {
+		t.Fatalf("sem consulta, não deveria exigir token de serviço: %v", err)
+	}
+
+	os.Unsetenv("MONGO_URI") // ausente: volta ao padrão local (t.Setenv restaura no fim)
+	if cfg := Carregar(); !cfg.ConsultaAtiva() || cfg.MongoURI != "mongodb://localhost:27017" {
+		t.Fatalf("MONGO_URI ausente deveria usar o padrão local, veio %q", cfg.MongoURI)
+	}
+}
+
 func TestValidar_TokenDeServico(t *testing.T) {
-	base := Config{KafkaBrokers: []string{"localhost:9092"}, KafkaConsumidores: 3}
+	// Com a consulta ligada (MongoURI preenchida), o token de serviço é exigido.
+	base := Config{KafkaBrokers: []string{"localhost:9092"}, KafkaConsumidores: 3, MongoURI: "mongodb://localhost:27017"}
 
 	casos := []struct {
 		nome     string
@@ -75,7 +95,7 @@ func TestValidar_TokenDePublicacao(t *testing.T) {
 	tokenServico := strings.Repeat("s", TamanhoMinimoToken)
 	base := Config{
 		KafkaBrokers: []string{"localhost:9092"}, KafkaConsumidores: 3, TokenServico: tokenServico,
-		HTTPEndereco: ":8080", HTTPEnderecoPublicacao: ":8081",
+		HTTPEndereco: ":8080", HTTPEnderecoPublicacao: ":8081", MongoURI: "mongodb://localhost:27017",
 	}
 
 	casos := []struct {

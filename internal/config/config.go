@@ -27,6 +27,8 @@ type Config struct {
 	CassandraUsuario  string
 	CassandraSenha    string
 
+	// MongoURI DEFINIDA e vazia desliga a cópia de consulta no Mongo e a API
+	// de consulta: só o Cassandra grava. Variável ausente usa o padrão local.
 	MongoURI   string
 	MongoBanco string
 
@@ -48,6 +50,11 @@ type Config struct {
 	FiltrosExecucao string // caminho do JSON com os filtros do executor
 }
 
+// ConsultaAtiva diz se a cópia no Mongo e a API de consulta devem subir.
+func (c Config) ConsultaAtiva() bool {
+	return c.MongoURI != ""
+}
+
 // PublicacaoAtiva diz se a rota de publicação deve subir.
 func (c Config) PublicacaoAtiva() bool {
 	return c.TokenPublicacao != ""
@@ -59,8 +66,8 @@ const TamanhoMinimoToken = 32
 // Validar recusa uma configuração que deixaria o serviço inseguro. É chamada
 // no início do main: melhor não subir do que subir aberto.
 func (c Config) Validar() error {
-	if len(c.TokenServico) < TamanhoMinimoToken {
-		return fmt.Errorf("AUDITORIA_TOKEN_SERVICO é obrigatória e precisa de pelo menos %d caracteres", TamanhoMinimoToken)
+	if c.ConsultaAtiva() && len(c.TokenServico) < TamanhoMinimoToken {
+		return fmt.Errorf("AUDITORIA_TOKEN_SERVICO é obrigatória com a consulta ligada e precisa de pelo menos %d caracteres", TamanhoMinimoToken)
 	}
 	if c.PublicacaoAtiva() {
 		if len(c.TokenPublicacao) < TamanhoMinimoToken {
@@ -69,7 +76,7 @@ func (c Config) Validar() error {
 		if c.TokenPublicacao == c.TokenServico {
 			return errors.New("AUDITORIA_TOKEN_PUBLICACAO precisa ser diferente de AUDITORIA_TOKEN_SERVICO")
 		}
-		if c.HTTPEnderecoPublicacao == c.HTTPEndereco {
+		if c.ConsultaAtiva() && c.HTTPEnderecoPublicacao == c.HTTPEndereco {
 			return errors.New("HTTP_ENDERECO_PUBLICACAO precisa ser diferente de HTTP_ENDERECO")
 		}
 	}
@@ -101,7 +108,7 @@ func Carregar() Config {
 		CassandraUsuario:  ler("CASSANDRA_USUARIO", ""),
 		CassandraSenha:    ler("CASSANDRA_SENHA", ""),
 
-		MongoURI:   ler("MONGO_URI", "mongodb://localhost:27017"),
+		MongoURI:   lerPermitindoVazio("MONGO_URI", "mongodb://localhost:27017"),
 		MongoBanco: ler("MONGO_BANCO", "auditoria"),
 
 		HTTPEndereco: ler("HTTP_ENDERECO", ":8080"),
@@ -114,6 +121,15 @@ func Carregar() Config {
 		CatalogoAcoes:   ler("CATALOGO_ACOES", "config/acoes.json"),
 		FiltrosExecucao: ler("FILTROS_EXECUCAO", "config/filtros.json"),
 	}
+}
+
+// lerPermitindoVazio é como ler, mas distingue "definida e vazia" (devolve "",
+// que desliga o recurso) de "ausente" (devolve o padrão).
+func lerPermitindoVazio(chave, padrao string) string {
+	if v, ok := os.LookupEnv(chave); ok {
+		return strings.TrimSpace(v)
+	}
+	return padrao
 }
 
 func ler(chave, padrao string) string {
