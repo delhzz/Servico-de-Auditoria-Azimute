@@ -83,7 +83,7 @@ func exigirTokenDeServico(esperado string, log *slog.Logger) func(http.HandlerFu
 				subtle.ConstantTimeCompare(resumoRecebido[:], resumoEsperado[:]) == 1
 			if !valido {
 				// Nunca registrar o token (nem o recebido): só onde e de quem.
-				log.WarnContext(r.Context(), "consulta sem token de serviço válido",
+				log.WarnContext(r.Context(), "requisição sem token de serviço válido",
 					"caminho", r.URL.Path, "origem", r.RemoteAddr)
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				responderErro(w, http.StatusUnauthorized, "não autorizado")
@@ -103,7 +103,7 @@ func (a *apiAuditoria) listar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	registros, err := a.consulta.Listar(r.Context(), filtro)
-	a.responderLista(w, r, registros, err)
+	responderLista(w, r, a.log, registros, err)
 }
 
 // historico: GET /api/v1/entidades/solicitacao/<id>/historico?municipio_id=|escopo=plataforma
@@ -115,7 +115,7 @@ func (a *apiAuditoria) historico(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	registros, err := a.consulta.Historico(r.Context(), r.PathValue("entidade"), r.PathValue("entidade_id"), filtro)
-	a.responderLista(w, r, registros, err)
+	responderLista(w, r, a.log, registros, err)
 }
 
 // obter: GET /api/v1/auditoria/{id}?municipio_id=|escopo=plataforma
@@ -128,15 +128,15 @@ func (a *apiAuditoria) obter(w http.ResponseWriter, r *http.Request) {
 	}
 	registro, err := a.consulta.Obter(r.Context(), r.PathValue("id"), escopo)
 	if err != nil {
-		a.traduzirErro(w, r, err)
+		traduzirErro(w, r, a.log, err)
 		return
 	}
 	responderJSON(w, http.StatusOK, registro)
 }
 
-func (a *apiAuditoria) responderLista(w http.ResponseWriter, r *http.Request, registros []dominio.Registro, err error) {
+func responderLista(w http.ResponseWriter, r *http.Request, log *slog.Logger, registros []dominio.Registro, err error) {
 	if err != nil {
-		a.traduzirErro(w, r, err)
+		traduzirErro(w, r, log, err)
 		return
 	}
 	responderJSON(w, http.StatusOK, map[string]any{"itens": registros, "quantidade": len(registros)})
@@ -144,14 +144,14 @@ func (a *apiAuditoria) responderLista(w http.ResponseWriter, r *http.Request, re
 
 // traduzirErro converte erro de domínio em status HTTP. Erro desconhecido vira
 // 500 com mensagem genérica: o detalhe vai só para o log, nunca para o cliente.
-func (a *apiAuditoria) traduzirErro(w http.ResponseWriter, r *http.Request, err error) {
+func traduzirErro(w http.ResponseWriter, r *http.Request, log *slog.Logger, err error) {
 	switch {
 	case errors.Is(err, dominio.ErrFiltroInvalido):
 		responderErro(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, dominio.ErrNaoEncontrada):
 		responderErro(w, http.StatusNotFound, "registro não encontrado")
 	default:
-		a.log.ErrorContext(r.Context(), "falha na consulta", "caminho", r.URL.Path, "erro", err)
+		log.ErrorContext(r.Context(), "falha na consulta", "caminho", r.URL.Path, "erro", err)
 		responderErro(w, http.StatusInternalServerError, "erro interno")
 	}
 }
@@ -260,7 +260,7 @@ func RodarServidor(ctx context.Context, endereco string, rotas http.Handler, log
 	// ListenAndServe bloqueia, então roda numa goroutine e avisa pelo canal.
 	falhou := make(chan error, 1)
 	go func() { falhou <- servidor.ListenAndServe() }()
-	log.Info("api de consulta no ar", "endereco", endereco)
+	log.Info("servidor http no ar", "endereco", endereco)
 
 	// select espera o que acontecer primeiro: erro do servidor ou pedido de desligamento.
 	select {

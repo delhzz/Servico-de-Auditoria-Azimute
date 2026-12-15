@@ -80,6 +80,12 @@ func normalizar(f dominio.Filtro) (dominio.Filtro, error) {
 	if !f.Escopo.Valido() {
 		return f, errEscopo
 	}
+	return normalizarPaginacao(f)
+}
+
+// normalizarPaginacao aplica padrões e limites de página e confere o período.
+// Separada do escopo porque a consulta de ações do usuário não tem escopo.
+func normalizarPaginacao(f dominio.Filtro) (dominio.Filtro, error) {
 	if f.Pagina == 0 {
 		f.Pagina = 1
 	}

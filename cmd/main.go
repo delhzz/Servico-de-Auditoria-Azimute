@@ -1,7 +1,8 @@
 // Ponto de entrada do serviço de auditoria.
 //
-// O main só MONTA as peças (injeção de dependência feita à mão) e liga dois
-// ramos independentes, cada um esperando o próprio banco:
+// O main só MONTA as peças (injeção de dependência feita à mão) e liga ramos
+// independentes. Um tópico só (azimute.mensagens), lido por vários consumer
+// groups, cada um no seu ritmo:
 //
 //  1. Gravação (Cassandra): lê o Kafka, audita TUDO e, se o catálogo de
 //     ações mandar, distribui aos usuários.
@@ -9,14 +10,22 @@
 //     e grava tudo no Mongo (o Kafka é a fonte única: os bancos não se
 //     sincronizam entre si); e a API HTTP de consulta, interna — só a API do
 //     gerenciador a chama, com o token de serviço e o município do usuário.
+//     Com MONGO_URI vazia, não há cópia no Mongo: a API (se houver token de
+//     serviço) lê do Cassandra, só as rotas que as tabelas dele respondem.
+//  3. Execução (sem banco): lê o MESMO tópico com outro consumer group e
+//     passa ao executor só o que casa com os filtros (config/filtros.json).
+//  4. Publicação (sem banco, opcional): a API do gatilho, que coloca ações
+//     no tópico. Só sobe com AUDITORIA_TOKEN_PUBLICACAO definida.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,8 +37,11 @@ import (
 	"api-auditoria/internal/database"
 	"api-auditoria/internal/distribuicao"
 	"api-auditoria/internal/dominio"
+	"api-auditoria/internal/execucao"
 	"api-auditoria/internal/handlers"
+	"api-auditoria/internal/publicacao"
 	"api-auditoria/internal/service"
+	"api-auditoria/schema"
 )
 
 func main() {
@@ -60,8 +72,29 @@ func rodar(log *slog.Logger) error {
 	}
 	log.Info("catálogo de ações carregado", "arquivo", cfg.CatalogoAcoes, "acoes", len(catalogo))
 
+	filtros, err := config.CarregarFiltros(cfg.FiltrosExecucao)
+	if err != nil {
+		return err
+	}
+	log.Info("filtros de execução carregados", "arquivo", cfg.FiltrosExecucao, "regras", len(filtros))
+
+	comandosSchema, err := database.ComandosDoSchema(schema.Cassandra, cfg.CassandraKeyspace, cfg.CassandraReplicacao)
+	if err != nil {
+		return err
+	}
+	cassandra := &conexaoCassandra{
+		cfg: database.ConfigCassandra{
+			Hosts:    cfg.CassandraHosts,
+			Keyspace: cfg.CassandraKeyspace,
+			Usuario:  cfg.CassandraUsuario,
+			Senha:    cfg.CassandraSenha,
+		},
+		comandosSchema: comandosSchema,
+	}
+
 	log.Info("serviço iniciado", "topico", cfg.KafkaTopico, "brokers", cfg.KafkaBrokers,
-		"leitores_por_grupo", cfg.KafkaConsumidores)
+		"leitores_por_grupo", cfg.KafkaConsumidores, "mongo_ativo", cfg.MongoAtivo(),
+		"api_consulta", cfg.ModoConsulta(), "publicacao_ativa", cfg.PublicacaoAtiva())
 
 	// DOIS RAMOS INDEPENDENTES, cada um esperando o PRÓPRIO banco. Até a carga
 	// de 23/11/2026 o serviço conectava nos dois bancos antes de tudo: com o
@@ -69,24 +102,56 @@ func rodar(log *slog.Logger) error {
 	// caía junto, em loop de reinício. Agora:
 	//   - Cassandra fora: a gravação espera; a projeção e a API seguem no ar.
 	//   - Mongo fora: a projeção e a API esperam; a gravação da auditoria segue.
-	return rodarJuntas(ctx,
-		func(ctx context.Context) error { return ramoGravacao(ctx, cfg, catalogo, log) },
-		func(ctx context.Context) error { return ramoLeitura(ctx, cfg, catalogo, log) },
+	// Execução e publicação não usam banco: seguem com qualquer um dos dois fora.
+	ramos := []func(context.Context) error{
+		func(ctx context.Context) error { return ramoGravacao(ctx, cfg, cassandra, catalogo, log) },
+		func(ctx context.Context) error { return ramoExecucao(ctx, cfg, filtros, log) },
+	}
+	// MONGO_URI vazia: sem cópia no Mongo (nada fica tentando conectar num
+	// Mongo que não existe). Aí, com token de serviço, a API de consulta lê do
+	// Cassandra; sem token, não há API de consulta.
+	switch {
+	case cfg.MongoAtivo():
+		ramos = append(ramos, func(ctx context.Context) error { return ramoLeitura(ctx, cfg, catalogo, log) })
+	case cfg.APICassandraAtiva():
+		ramos = append(ramos, func(ctx context.Context) error { return ramoConsultaCassandra(ctx, cfg, cassandra, log) })
+	}
+	if cfg.PublicacaoAtiva() {
+		ramos = append(ramos, func(ctx context.Context) error { return ramoPublicacao(ctx, cfg, log) })
+	}
+	return rodarJuntas(ctx, ramos...)
+}
+
+// ramoExecucao: o segundo consumidor do tópico. Lê tudo e passa ao executor só
+// o que casa com os filtros. Por enquanto o executor só escreve no log.
+func ramoExecucao(ctx context.Context, cfg config.Config, filtros dominio.RegrasExecucao, log *slog.Logger) error {
+	log = log.With("ramo", "execucao")
+	execucaoFiltrada := service.NovoProcessadorExecucao(
+		filtros,
+		execucao.NovoExecutorEmLog(log), // trocar pelo executor real
 	)
+	// Grupo novo começa do FIM do tópico: subir o executor pela primeira vez
+	// não pode reexecutar o histórico inteiro. (Auditoria e projeção começam do
+	// início, porque precisam registrar tudo o que o tópico guarda.)
+	return rodarJuntas(ctx, leitoresAPartirDe(cfg, cfg.KafkaGrupoExecutor, kafka.LastOffset, execucaoFiltrada, log)...)
+}
+
+// ramoPublicacao: a API do gatilho, que coloca ações no tópico. Servidor e
+// porta próprios, separados da consulta.
+func ramoPublicacao(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+	log = log.With("ramo", "publicacao")
+	publicador := publicacao.NovoPublicadorKafka(cfg.KafkaBrokers, cfg.KafkaTopico)
+	defer publicador.Close()
+
+	api := handlers.NovaAPIPublicacao(service.NovaPublicacao(publicador), cfg.TokenPublicacao, log)
+	return handlers.RodarServidor(ctx, cfg.HTTPEnderecoPublicacao, api, log)
 }
 
 // ramoGravacao: conecta no Cassandra (insistindo) e roda os leitores do grupo
 // de gravação, que auditam e distribuem.
-func ramoGravacao(ctx context.Context, cfg config.Config, catalogo dominio.Catalogo, log *slog.Logger) error {
+func ramoGravacao(ctx context.Context, cfg config.Config, cassandra *conexaoCassandra, catalogo dominio.Catalogo, log *slog.Logger) error {
 	log = log.With("ramo", "gravacao")
-	sessao, err := comInsistencia(ctx, log, "cassandra", func(context.Context) (*gocql.Session, error) {
-		return database.ConectarCassandra(database.ConfigCassandra{
-			Hosts:    cfg.CassandraHosts,
-			Keyspace: cfg.CassandraKeyspace,
-			Usuario:  cfg.CassandraUsuario,
-			Senha:    cfg.CassandraSenha,
-		})
-	})
+	sessao, err := cassandra.conectar(ctx, log)
 	if err != nil {
 		return nil // só sai daqui com erro se o serviço estiver desligando
 	}
@@ -97,7 +162,64 @@ func ramoGravacao(ctx context.Context, cfg config.Config, catalogo dominio.Catal
 		distribuicao.NovoDistribuidorEmLog(log), // trocar pelo canal real de entrega
 		catalogo,
 	)
-	return rodarJuntas(ctx, leitores(cfg, cfg.KafkaGrupo, gravacao, log)...)
+	return rodarJuntas(ctx, leitores(cfg, cfg.KafkaGrupoGravacao, gravacao, log)...)
+}
+
+// ramoConsultaCassandra: sem Mongo, a API de consulta lê do Cassandra, com uma
+// sessão própria (o ramo de gravação segue independente).
+func ramoConsultaCassandra(ctx context.Context, cfg config.Config, cassandra *conexaoCassandra, log *slog.Logger) error {
+	log = log.With("ramo", "consulta")
+	sessao, err := cassandra.conectar(ctx, log)
+	if err != nil {
+		return nil
+	}
+	defer sessao.Close()
+
+	consulta := service.NovaConsultaCassandra(database.NovaLeituraCassandra(sessao))
+	api := handlers.NovaAPICassandra(consulta, cfg.TokenServico, log)
+	return handlers.RodarServidor(ctx, cfg.HTTPEndereco, api, log)
+}
+
+// conexaoCassandra conecta (insistindo) e, na primeira vez, cria keyspace e
+// tabelas. O mutex garante que só um ramo roda o schema por vez: criar a
+// mesma tabela em paralelo pode deixar o Cassandra com esquemas divergentes.
+type conexaoCassandra struct {
+	cfg            database.ConfigCassandra
+	comandosSchema []string
+
+	mu           sync.Mutex
+	schemaPronto bool
+}
+
+func (c *conexaoCassandra) conectar(ctx context.Context, log *slog.Logger) (*gocql.Session, error) {
+	return comInsistencia(ctx, log, "cassandra", func(ctx context.Context) (*gocql.Session, error) {
+		if err := c.garantirSchema(ctx, log); err != nil {
+			return nil, err
+		}
+		return database.ConectarCassandra(c.cfg)
+	})
+}
+
+// garantirSchema só devolve erro quando o Cassandra está fora (vale tentar de
+// novo). Erro do próprio CQL (ex.: usuário sem permissão de CREATE) vira
+// aviso: o serviço segue com as tabelas que já existirem.
+func (c *conexaoCassandra) garantirSchema(ctx context.Context, log *slog.Logger) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.schemaPronto {
+		return nil
+	}
+	err := database.GarantirSchema(ctx, c.cfg, c.comandosSchema)
+	switch {
+	case errors.Is(err, database.ErrConexaoCassandra):
+		return err
+	case err != nil:
+		log.Warn("não foi possível criar o schema; seguindo com as tabelas que existirem", "erro", err)
+	default:
+		log.Info("schema do cassandra conferido", "keyspace", c.cfg.Keyspace, "comandos", len(c.comandosSchema))
+	}
+	c.schemaPronto = true
+	return nil
 }
 
 // ramoLeitura: conecta no Mongo (insistindo) e roda os leitores do grupo de
@@ -128,7 +250,7 @@ func ramoLeitura(ctx context.Context, cfg config.Config, catalogo dominio.Catalo
 	projecao := service.NovoProcessador(m.acoes, distribuicao.Ignorar{}, catalogo)
 	api := handlers.NovaAPI(service.NovaConsulta(m.acoes), cfg.TokenServico, log)
 
-	tarefas := leitores(cfg, cfg.KafkaGrupoProjecao, projecao, log)
+	tarefas := leitores(cfg, cfg.KafkaGrupoConsulta, projecao, log)
 	tarefas = append(tarefas, func(ctx context.Context) error {
 		return handlers.RodarServidor(ctx, cfg.HTTPEndereco, api, log)
 	})
@@ -141,10 +263,17 @@ func ramoLeitura(ctx context.Context, cfg config.Config, catalogo dominio.Catalo
 // partição, pela chave). O processador é compartilhado: as sessões do
 // Cassandra e do Mongo são seguras para uso concorrente, e o catálogo só é lido.
 func leitores(cfg config.Config, grupo string, processador handlers.Processador, log *slog.Logger) []func(context.Context) error {
+	return leitoresAPartirDe(cfg, grupo, kafka.FirstOffset, processador, log)
+}
+
+// leitoresAPartirDe é o mesmo, escolhendo onde um grupo NOVO (sem posição
+// salva no Kafka) começa: kafka.FirstOffset (início) ou kafka.LastOffset (fim).
+// Grupo que já tem posição salva continua de onde parou, nos dois casos.
+func leitoresAPartirDe(cfg config.Config, grupo string, inicio int64, processador handlers.Processador, log *slog.Logger) []func(context.Context) error {
 	tarefas := make([]func(context.Context) error, cfg.KafkaConsumidores)
 	for i := range tarefas {
 		tarefas[i] = func(ctx context.Context) error {
-			leitor := novoLeitor(cfg, grupo)
+			leitor := novoLeitor(cfg, grupo, inicio)
 			defer leitor.Close() // fechar também envia os offsets que estão na fila
 			return handlers.NovoConsumidorKafka(leitor, processador, log.With("leitor", i)).Rodar(ctx)
 		}
@@ -181,12 +310,12 @@ func comInsistencia[T any](ctx context.Context, log *slog.Logger, banco string, 
 	}
 }
 
-func novoLeitor(cfg config.Config, grupo string) *kafka.Reader {
+func novoLeitor(cfg config.Config, grupo string, inicio int64) *kafka.Reader {
 	return kafka.NewReader(kafka.ReaderConfig{
 		Brokers:     cfg.KafkaBrokers,
 		Topic:       cfg.KafkaTopico,
 		GroupID:     grupo,
-		StartOffset: kafka.FirstOffset, // grupo novo começa do início do tópico
+		StartOffset: inicio, // onde um grupo novo começa (início ou fim do tópico)
 
 		// Confirma os offsets em LOTE, uma vez por segundo, em vez de uma ida e
 		// volta ao Kafka por mensagem (era o gargalo: ~100 mensagens/s).

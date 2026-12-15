@@ -14,8 +14,9 @@ import (
 type Config struct {
 	KafkaBrokers       []string // ex.: "kafka1:9092,kafka2:9092"
 	KafkaTopico        string
-	KafkaGrupo         string // consumer group da gravação (Cassandra + distribuição)
-	KafkaGrupoProjecao string // consumer group da projeção de leitura (Mongo)
+	KafkaGrupoGravacao string // consumer group da gravação (Cassandra + distribuição)
+	KafkaGrupoConsulta string // consumer group da consulta (cópia de leitura no Mongo)
+	KafkaGrupoExecutor string // consumer group do executor (filtra e executa)
 	// KafkaConsumidores: quantos leitores por consumer group. O Kafka entrega
 	// cada partição a UM leitor do grupo, então o ideal é igual ao número de
 	// partições do tópico (3 no local). Mais que isso, os extras ficam parados.
@@ -25,7 +26,13 @@ type Config struct {
 	CassandraKeyspace string
 	CassandraUsuario  string
 	CassandraSenha    string
+	// CassandraReplicacao troca a replicação do keyspace criado ao subir.
+	// Vazia = a do schema (SimpleStrategy, fator 1: só local/staging).
+	CassandraReplicacao string
 
+	// MongoURI DEFINIDA e vazia desliga a cópia no Mongo. Aí a API de consulta,
+	// se houver token de serviço, lê do Cassandra (só as rotas que ele
+	// responde). Variável ausente usa o padrão local.
 	MongoURI   string
 	MongoBanco string
 
@@ -36,7 +43,43 @@ type Config struct {
 	// nunca do código, e nunca vai para o log.
 	TokenServico string
 
-	CatalogoAcoes string // caminho do JSON com as regras de cada ação
+	// TokenPublicacao libera a rota que PUBLICA ações no tópico (o gatilho).
+	// Também é credencial. Vazio = rota de publicação desligada (o servidor
+	// dela nem sobe). Precisa ser diferente do TokenServico: quem consulta
+	// não publica, e quem publica não consulta.
+	TokenPublicacao        string
+	HTTPEnderecoPublicacao string
+
+	CatalogoAcoes   string // caminho do JSON com as regras de cada ação
+	FiltrosExecucao string // caminho do JSON com os filtros do executor
+}
+
+// MongoAtivo diz se a cópia no Mongo (e a API de consulta sobre ela) sobe.
+func (c Config) MongoAtivo() bool {
+	return c.MongoURI != ""
+}
+
+// APICassandraAtiva: sem Mongo, a API de consulta lê do Cassandra, desde que
+// haja token de serviço. Sem token, nenhuma API de consulta sobe.
+func (c Config) APICassandraAtiva() bool {
+	return !c.MongoAtivo() && c.TokenServico != ""
+}
+
+// ModoConsulta resume, para o log, de onde a API de consulta lê.
+func (c Config) ModoConsulta() string {
+	switch {
+	case c.MongoAtivo():
+		return "mongo"
+	case c.APICassandraAtiva():
+		return "cassandra"
+	default:
+		return "desligada"
+	}
+}
+
+// PublicacaoAtiva diz se a rota de publicação deve subir.
+func (c Config) PublicacaoAtiva() bool {
+	return c.TokenPublicacao != ""
 }
 
 // TamanhoMinimoToken: abaixo disso o token é adivinhável por força bruta.
@@ -45,8 +88,22 @@ const TamanhoMinimoToken = 32
 // Validar recusa uma configuração que deixaria o serviço inseguro. É chamada
 // no início do main: melhor não subir do que subir aberto.
 func (c Config) Validar() error {
-	if len(c.TokenServico) < TamanhoMinimoToken {
-		return fmt.Errorf("AUDITORIA_TOKEN_SERVICO é obrigatória e precisa de pelo menos %d caracteres", TamanhoMinimoToken)
+	if c.MongoAtivo() && c.TokenServico == "" {
+		return errors.New("AUDITORIA_TOKEN_SERVICO é obrigatória com o Mongo ligado")
+	}
+	if c.TokenServico != "" && len(c.TokenServico) < TamanhoMinimoToken {
+		return fmt.Errorf("AUDITORIA_TOKEN_SERVICO precisa de pelo menos %d caracteres", TamanhoMinimoToken)
+	}
+	if c.PublicacaoAtiva() {
+		if len(c.TokenPublicacao) < TamanhoMinimoToken {
+			return fmt.Errorf("AUDITORIA_TOKEN_PUBLICACAO precisa de pelo menos %d caracteres (ou fique vazia para desligar a publicação)", TamanhoMinimoToken)
+		}
+		if c.TokenPublicacao == c.TokenServico {
+			return errors.New("AUDITORIA_TOKEN_PUBLICACAO precisa ser diferente de AUDITORIA_TOKEN_SERVICO")
+		}
+		if c.ModoConsulta() != "desligada" && c.HTTPEnderecoPublicacao == c.HTTPEndereco {
+			return errors.New("HTTP_ENDERECO_PUBLICACAO precisa ser diferente de HTTP_ENDERECO")
+		}
 	}
 	if len(c.KafkaBrokers) == 0 {
 		return errors.New("KAFKA_BROKERS vazia")
@@ -66,8 +123,9 @@ func Carregar() Config {
 	return Config{
 		KafkaBrokers:       lista(ler("KAFKA_BROKERS", "localhost:9092,localhost:9094")),
 		KafkaTopico:        ler("KAFKA_TOPICO", "azimute.mensagens"),
-		KafkaGrupo:         ler("KAFKA_GRUPO", "servico-auditoria"),
-		KafkaGrupoProjecao: ler("KAFKA_GRUPO_PROJECAO", "servico-auditoria-projecao"),
+		KafkaGrupoGravacao: ler("KAFKA_GRUPO_GRAVACAO", "servico-auditoria-gravacao"),
+		KafkaGrupoConsulta: ler("KAFKA_GRUPO_CONSULTA", "servico-auditoria-consulta"),
+		KafkaGrupoExecutor: ler("KAFKA_GRUPO_EXECUTOR", "servico-auditoria-executor"),
 		KafkaConsumidores:  inteiro(ler("KAFKA_CONSUMIDORES", "3")),
 
 		CassandraHosts:    lista(ler("CASSANDRA_HOSTS", "localhost")),
@@ -75,15 +133,30 @@ func Carregar() Config {
 		CassandraUsuario:  ler("CASSANDRA_USUARIO", ""),
 		CassandraSenha:    ler("CASSANDRA_SENHA", ""),
 
-		MongoURI:   ler("MONGO_URI", "mongodb://localhost:27017"),
+		CassandraReplicacao: ler("CASSANDRA_REPLICACAO", ""),
+
+		MongoURI:   lerPermitindoVazio("MONGO_URI", "mongodb://localhost:27017"),
 		MongoBanco: ler("MONGO_BANCO", "auditoria"),
 
 		HTTPEndereco: ler("HTTP_ENDERECO", ":8080"),
 
 		TokenServico: ler("AUDITORIA_TOKEN_SERVICO", ""), // sem padrão de propósito
 
-		CatalogoAcoes: ler("CATALOGO_ACOES", "config/acoes.json"),
+		TokenPublicacao:        ler("AUDITORIA_TOKEN_PUBLICACAO", ""), // sem padrão: vazio = desligada
+		HTTPEnderecoPublicacao: ler("HTTP_ENDERECO_PUBLICACAO", ":8081"),
+
+		CatalogoAcoes:   ler("CATALOGO_ACOES", "config/acoes.json"),
+		FiltrosExecucao: ler("FILTROS_EXECUCAO", "config/filtros.json"),
 	}
+}
+
+// lerPermitindoVazio é como ler, mas distingue "definida e vazia" (devolve "",
+// que desliga o recurso) de "ausente" (devolve o padrão).
+func lerPermitindoVazio(chave, padrao string) string {
+	if v, ok := os.LookupEnv(chave); ok {
+		return strings.TrimSpace(v)
+	}
+	return padrao
 }
 
 func ler(chave, padrao string) string {
