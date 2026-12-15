@@ -9,17 +9,31 @@ import (
 func TestConsulta_MongoVazioDesliga(t *testing.T) {
 	t.Setenv("MONGO_URI", "")
 	cfg := Carregar()
-	if cfg.ConsultaAtiva() {
-		t.Fatal("MONGO_URI definida e vazia deveria desligar a consulta")
+	if cfg.MongoAtivo() {
+		t.Fatal("MONGO_URI definida e vazia deveria desligar o Mongo")
 	}
-	// Sem consulta, o token de serviço não é exigido (a API nem sobe).
+	// Sem Mongo e sem token: nenhuma API de consulta, e o token não é exigido.
 	cfg.TokenServico = ""
 	if err := cfg.Validar(); err != nil {
-		t.Fatalf("sem consulta, não deveria exigir token de serviço: %v", err)
+		t.Fatalf("sem Mongo e sem token, não deveria dar erro: %v", err)
+	}
+	if modo := cfg.ModoConsulta(); modo != "desligada" {
+		t.Fatalf("modo = %q, queria desligada", modo)
+	}
+
+	// Sem Mongo e com token: a API lê do Cassandra.
+	cfg.TokenServico = strings.Repeat("a", TamanhoMinimoToken)
+	if err := cfg.Validar(); err != nil || cfg.ModoConsulta() != "cassandra" {
+		t.Fatalf("modo = %q, erro = %v; queria cassandra sem erro", cfg.ModoConsulta(), err)
+	}
+	// Token presente, mas curto: recusa mesmo sem Mongo.
+	cfg.TokenServico = "curto"
+	if err := cfg.Validar(); err == nil {
+		t.Fatal("token curto deveria ser recusado")
 	}
 
 	os.Unsetenv("MONGO_URI") // ausente: volta ao padrão local (t.Setenv restaura no fim)
-	if cfg := Carregar(); !cfg.ConsultaAtiva() || cfg.MongoURI != "mongodb://localhost:27017" {
+	if cfg := Carregar(); !cfg.MongoAtivo() || cfg.MongoURI != "mongodb://localhost:27017" {
 		t.Fatalf("MONGO_URI ausente deveria usar o padrão local, veio %q", cfg.MongoURI)
 	}
 }

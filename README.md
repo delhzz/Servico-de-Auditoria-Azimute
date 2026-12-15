@@ -130,6 +130,20 @@ Duas travas, nas três rotas:
 
 Filtros da lista: `usuario_id`, `entidade`, `entidade_id`, `acao`, `com_alerta=true`, `de` e `ate` (RFC 3339; `de` inclusivo, `ate` exclusivo), `pagina` (padrão 1) e `limite` (padrão 50, máximo 200).
 
+### Modo só Cassandra (`MONGO_URI=` vazia)
+
+Sem Mongo, a API lê do Cassandra, **se** `AUDITORIA_TOKEN_SERVICO` estiver definida (sem ela, nenhuma API de consulta sobe). Só existem as rotas que as tabelas do Cassandra respondem; `/auditoria` e `/auditoria/{id}` respondem 404.
+
+| Rota | O que devolve |
+|---|---|
+| `GET /api/v1/usuarios/{usuario_id}/acoes` | o que o usuário fez (ação, quando, sobre o quê, motivo, dados), mais recente primeiro, **sem recorte de município**: quem pode ver isso é decidido no gerenciador |
+| `GET /api/v1/entidades/{entidade}/{entidade_id}/historico` | igual à rota do Mongo (escopo obrigatório) |
+| `GET /healthz` | saúde (aberta) |
+
+Período das ações: `de` e `ate` aceitam uma data (`2026-12-01`) ou RFC 3339; uma data em `ate` inclui o dia inteiro. Padrão: últimos 30 dias; **máximo 90 dias por chamada** (histórico mais longo: uma chamada por período). `pagina` e `limite` como acima, até 10 mil registros de deslocamento.
+
+Ao subir, o serviço **cria o keyspace e as tabelas** (`schema/cassandra.cql`, embutido no binário, tudo `IF NOT EXISTS`). Se o usuário do Cassandra não puder criar, o serviço avisa no log e segue com as tabelas que existirem. Com várias réplicas do serviço, suba uma primeiro: criar a mesma tabela em paralelo pode deixar o Cassandra com esquemas divergentes.
+
 ## API de publicação (gatilho, interna e opcional)
 
 `POST /api/v1/acoes`, na porta **8081**, coloca uma ação no tópico `azimute.mensagens`. Dali ela segue o caminho de qualquer outra mensagem.
@@ -302,7 +316,7 @@ A conferência no Cassandra é feita **por partição**. Um `count(*)` com `ALLO
 
 | Variável | Padrão (local) |
 |---|---|
-| `AUDITORIA_TOKEN_SERVICO` | **sem padrão, obrigatória com a consulta ligada** (mínimo 32 caracteres). O mesmo valor vai na API do gerenciador |
+| `AUDITORIA_TOKEN_SERVICO` | **sem padrão.** Obrigatória com o Mongo ligado; sem Mongo, liga a API sobre o Cassandra (vazia = sem API de consulta). Mínimo 32 caracteres. O mesmo valor vai na API do gerenciador |
 | `KAFKA_BROKERS` | `localhost:9092,localhost:9094` (produção: o Kafka do Dokploy) |
 | `KAFKA_TOPICO` | `azimute.mensagens` |
 | `KAFKA_GRUPO_GRAVACAO` | `servico-auditoria-gravacao` |
@@ -312,7 +326,8 @@ A conferência no Cassandra é feita **por partição**. Um `count(*)` com `ALLO
 | `CASSANDRA_HOSTS` | `localhost` |
 | `CASSANDRA_KEYSPACE` | `auditoria` |
 | `CASSANDRA_USUARIO` / `CASSANDRA_SENHA` | vazio (sem autenticação) |
-| `MONGO_URI` | `mongodb://localhost:27017`. **Definida e vazia** (`MONGO_URI=`) desliga a cópia no Mongo e a API de consulta: só o Cassandra grava |
+| `CASSANDRA_REPLICACAO` | vazio = a do schema (`SimpleStrategy`, fator 1: só local/staging). Produção: ex. `{'class': 'NetworkTopologyStrategy', 'dc1': 3}` |
+| `MONGO_URI` | `mongodb://localhost:27017`. **Definida e vazia** (`MONGO_URI=`) desliga a cópia no Mongo; a API de consulta passa a ler do Cassandra (ver "Modo só Cassandra") |
 | `MONGO_BANCO` | `auditoria` |
 | `HTTP_ENDERECO` | `:8080` |
 | `CATALOGO_ACOES` | `config/acoes.json` (na imagem: `/config/acoes.json`) |

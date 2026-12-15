@@ -10,6 +10,8 @@
 //     e grava tudo no Mongo (o Kafka é a fonte única: os bancos não se
 //     sincronizam entre si); e a API HTTP de consulta, interna — só a API do
 //     gerenciador a chama, com o token de serviço e o município do usuário.
+//     Com MONGO_URI vazia, não há cópia no Mongo: a API (se houver token de
+//     serviço) lê do Cassandra, só as rotas que as tabelas dele respondem.
 //  3. Execução (sem banco): lê o MESMO tópico com outro consumer group e
 //     passa ao executor só o que casa com os filtros (config/filtros.json).
 //  4. Publicação (sem banco, opcional): a API do gatilho, que coloca ações
@@ -18,10 +20,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,6 +41,7 @@ import (
 	"api-auditoria/internal/handlers"
 	"api-auditoria/internal/publicacao"
 	"api-auditoria/internal/service"
+	"api-auditoria/schema"
 )
 
 func main() {
@@ -73,9 +78,23 @@ func rodar(log *slog.Logger) error {
 	}
 	log.Info("filtros de execução carregados", "arquivo", cfg.FiltrosExecucao, "regras", len(filtros))
 
+	comandosSchema, err := database.ComandosDoSchema(schema.Cassandra, cfg.CassandraKeyspace, cfg.CassandraReplicacao)
+	if err != nil {
+		return err
+	}
+	cassandra := &conexaoCassandra{
+		cfg: database.ConfigCassandra{
+			Hosts:    cfg.CassandraHosts,
+			Keyspace: cfg.CassandraKeyspace,
+			Usuario:  cfg.CassandraUsuario,
+			Senha:    cfg.CassandraSenha,
+		},
+		comandosSchema: comandosSchema,
+	}
+
 	log.Info("serviço iniciado", "topico", cfg.KafkaTopico, "brokers", cfg.KafkaBrokers,
-		"leitores_por_grupo", cfg.KafkaConsumidores, "consulta_ativa", cfg.ConsultaAtiva(),
-		"publicacao_ativa", cfg.PublicacaoAtiva())
+		"leitores_por_grupo", cfg.KafkaConsumidores, "mongo_ativo", cfg.MongoAtivo(),
+		"api_consulta", cfg.ModoConsulta(), "publicacao_ativa", cfg.PublicacaoAtiva())
 
 	// DOIS RAMOS INDEPENDENTES, cada um esperando o PRÓPRIO banco. Até a carga
 	// de 23/11/2026 o serviço conectava nos dois bancos antes de tudo: com o
@@ -85,13 +104,17 @@ func rodar(log *slog.Logger) error {
 	//   - Mongo fora: a projeção e a API esperam; a gravação da auditoria segue.
 	// Execução e publicação não usam banco: seguem com qualquer um dos dois fora.
 	ramos := []func(context.Context) error{
-		func(ctx context.Context) error { return ramoGravacao(ctx, cfg, catalogo, log) },
+		func(ctx context.Context) error { return ramoGravacao(ctx, cfg, cassandra, catalogo, log) },
 		func(ctx context.Context) error { return ramoExecucao(ctx, cfg, filtros, log) },
 	}
-	// MONGO_URI vazia: só o Cassandra grava. Sem cópia no Mongo e sem API de
-	// consulta (nada fica tentando conectar num Mongo que não existe).
-	if cfg.ConsultaAtiva() {
+	// MONGO_URI vazia: sem cópia no Mongo (nada fica tentando conectar num
+	// Mongo que não existe). Aí, com token de serviço, a API de consulta lê do
+	// Cassandra; sem token, não há API de consulta.
+	switch {
+	case cfg.MongoAtivo():
 		ramos = append(ramos, func(ctx context.Context) error { return ramoLeitura(ctx, cfg, catalogo, log) })
+	case cfg.APICassandraAtiva():
+		ramos = append(ramos, func(ctx context.Context) error { return ramoConsultaCassandra(ctx, cfg, cassandra, log) })
 	}
 	if cfg.PublicacaoAtiva() {
 		ramos = append(ramos, func(ctx context.Context) error { return ramoPublicacao(ctx, cfg, log) })
@@ -126,16 +149,9 @@ func ramoPublicacao(ctx context.Context, cfg config.Config, log *slog.Logger) er
 
 // ramoGravacao: conecta no Cassandra (insistindo) e roda os leitores do grupo
 // de gravação, que auditam e distribuem.
-func ramoGravacao(ctx context.Context, cfg config.Config, catalogo dominio.Catalogo, log *slog.Logger) error {
+func ramoGravacao(ctx context.Context, cfg config.Config, cassandra *conexaoCassandra, catalogo dominio.Catalogo, log *slog.Logger) error {
 	log = log.With("ramo", "gravacao")
-	sessao, err := comInsistencia(ctx, log, "cassandra", func(context.Context) (*gocql.Session, error) {
-		return database.ConectarCassandra(database.ConfigCassandra{
-			Hosts:    cfg.CassandraHosts,
-			Keyspace: cfg.CassandraKeyspace,
-			Usuario:  cfg.CassandraUsuario,
-			Senha:    cfg.CassandraSenha,
-		})
-	})
+	sessao, err := cassandra.conectar(ctx, log)
 	if err != nil {
 		return nil // só sai daqui com erro se o serviço estiver desligando
 	}
@@ -147,6 +163,63 @@ func ramoGravacao(ctx context.Context, cfg config.Config, catalogo dominio.Catal
 		catalogo,
 	)
 	return rodarJuntas(ctx, leitores(cfg, cfg.KafkaGrupoGravacao, gravacao, log)...)
+}
+
+// ramoConsultaCassandra: sem Mongo, a API de consulta lê do Cassandra, com uma
+// sessão própria (o ramo de gravação segue independente).
+func ramoConsultaCassandra(ctx context.Context, cfg config.Config, cassandra *conexaoCassandra, log *slog.Logger) error {
+	log = log.With("ramo", "consulta")
+	sessao, err := cassandra.conectar(ctx, log)
+	if err != nil {
+		return nil
+	}
+	defer sessao.Close()
+
+	consulta := service.NovaConsultaCassandra(database.NovaLeituraCassandra(sessao))
+	api := handlers.NovaAPICassandra(consulta, cfg.TokenServico, log)
+	return handlers.RodarServidor(ctx, cfg.HTTPEndereco, api, log)
+}
+
+// conexaoCassandra conecta (insistindo) e, na primeira vez, cria keyspace e
+// tabelas. O mutex garante que só um ramo roda o schema por vez: criar a
+// mesma tabela em paralelo pode deixar o Cassandra com esquemas divergentes.
+type conexaoCassandra struct {
+	cfg            database.ConfigCassandra
+	comandosSchema []string
+
+	mu           sync.Mutex
+	schemaPronto bool
+}
+
+func (c *conexaoCassandra) conectar(ctx context.Context, log *slog.Logger) (*gocql.Session, error) {
+	return comInsistencia(ctx, log, "cassandra", func(ctx context.Context) (*gocql.Session, error) {
+		if err := c.garantirSchema(ctx, log); err != nil {
+			return nil, err
+		}
+		return database.ConectarCassandra(c.cfg)
+	})
+}
+
+// garantirSchema só devolve erro quando o Cassandra está fora (vale tentar de
+// novo). Erro do próprio CQL (ex.: usuário sem permissão de CREATE) vira
+// aviso: o serviço segue com as tabelas que já existirem.
+func (c *conexaoCassandra) garantirSchema(ctx context.Context, log *slog.Logger) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.schemaPronto {
+		return nil
+	}
+	err := database.GarantirSchema(ctx, c.cfg, c.comandosSchema)
+	switch {
+	case errors.Is(err, database.ErrConexaoCassandra):
+		return err
+	case err != nil:
+		log.Warn("não foi possível criar o schema; seguindo com as tabelas que existirem", "erro", err)
+	default:
+		log.Info("schema do cassandra conferido", "keyspace", c.cfg.Keyspace, "comandos", len(c.comandosSchema))
+	}
+	c.schemaPronto = true
+	return nil
 }
 
 // ramoLeitura: conecta no Mongo (insistindo) e roda os leitores do grupo de

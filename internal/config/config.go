@@ -26,9 +26,13 @@ type Config struct {
 	CassandraKeyspace string
 	CassandraUsuario  string
 	CassandraSenha    string
+	// CassandraReplicacao troca a replicação do keyspace criado ao subir.
+	// Vazia = a do schema (SimpleStrategy, fator 1: só local/staging).
+	CassandraReplicacao string
 
-	// MongoURI DEFINIDA e vazia desliga a cópia de consulta no Mongo e a API
-	// de consulta: só o Cassandra grava. Variável ausente usa o padrão local.
+	// MongoURI DEFINIDA e vazia desliga a cópia no Mongo. Aí a API de consulta,
+	// se houver token de serviço, lê do Cassandra (só as rotas que ele
+	// responde). Variável ausente usa o padrão local.
 	MongoURI   string
 	MongoBanco string
 
@@ -50,9 +54,27 @@ type Config struct {
 	FiltrosExecucao string // caminho do JSON com os filtros do executor
 }
 
-// ConsultaAtiva diz se a cópia no Mongo e a API de consulta devem subir.
-func (c Config) ConsultaAtiva() bool {
+// MongoAtivo diz se a cópia no Mongo (e a API de consulta sobre ela) sobe.
+func (c Config) MongoAtivo() bool {
 	return c.MongoURI != ""
+}
+
+// APICassandraAtiva: sem Mongo, a API de consulta lê do Cassandra, desde que
+// haja token de serviço. Sem token, nenhuma API de consulta sobe.
+func (c Config) APICassandraAtiva() bool {
+	return !c.MongoAtivo() && c.TokenServico != ""
+}
+
+// ModoConsulta resume, para o log, de onde a API de consulta lê.
+func (c Config) ModoConsulta() string {
+	switch {
+	case c.MongoAtivo():
+		return "mongo"
+	case c.APICassandraAtiva():
+		return "cassandra"
+	default:
+		return "desligada"
+	}
 }
 
 // PublicacaoAtiva diz se a rota de publicação deve subir.
@@ -66,8 +88,11 @@ const TamanhoMinimoToken = 32
 // Validar recusa uma configuração que deixaria o serviço inseguro. É chamada
 // no início do main: melhor não subir do que subir aberto.
 func (c Config) Validar() error {
-	if c.ConsultaAtiva() && len(c.TokenServico) < TamanhoMinimoToken {
-		return fmt.Errorf("AUDITORIA_TOKEN_SERVICO é obrigatória com a consulta ligada e precisa de pelo menos %d caracteres", TamanhoMinimoToken)
+	if c.MongoAtivo() && c.TokenServico == "" {
+		return errors.New("AUDITORIA_TOKEN_SERVICO é obrigatória com o Mongo ligado")
+	}
+	if c.TokenServico != "" && len(c.TokenServico) < TamanhoMinimoToken {
+		return fmt.Errorf("AUDITORIA_TOKEN_SERVICO precisa de pelo menos %d caracteres", TamanhoMinimoToken)
 	}
 	if c.PublicacaoAtiva() {
 		if len(c.TokenPublicacao) < TamanhoMinimoToken {
@@ -76,7 +101,7 @@ func (c Config) Validar() error {
 		if c.TokenPublicacao == c.TokenServico {
 			return errors.New("AUDITORIA_TOKEN_PUBLICACAO precisa ser diferente de AUDITORIA_TOKEN_SERVICO")
 		}
-		if c.ConsultaAtiva() && c.HTTPEnderecoPublicacao == c.HTTPEndereco {
+		if c.ModoConsulta() != "desligada" && c.HTTPEnderecoPublicacao == c.HTTPEndereco {
 			return errors.New("HTTP_ENDERECO_PUBLICACAO precisa ser diferente de HTTP_ENDERECO")
 		}
 	}
@@ -107,6 +132,8 @@ func Carregar() Config {
 		CassandraKeyspace: ler("CASSANDRA_KEYSPACE", "auditoria"),
 		CassandraUsuario:  ler("CASSANDRA_USUARIO", ""),
 		CassandraSenha:    ler("CASSANDRA_SENHA", ""),
+
+		CassandraReplicacao: ler("CASSANDRA_REPLICACAO", ""),
 
 		MongoURI:   lerPermitindoVazio("MONGO_URI", "mongodb://localhost:27017"),
 		MongoBanco: ler("MONGO_BANCO", "auditoria"),

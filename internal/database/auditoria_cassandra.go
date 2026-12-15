@@ -26,6 +26,15 @@ type ConfigCassandra struct {
 
 // ConectarCassandra abre a sessão. Quem chama é responsável por sessao.Close().
 func ConectarCassandra(cfg ConfigCassandra) (*gocql.Session, error) {
+	sessao, err := novoCluster(cfg).CreateSession()
+	if err != nil {
+		return nil, fmt.Errorf("conectar no cassandra %v: %w", cfg.Hosts, err)
+	}
+	return sessao, nil
+}
+
+// novoCluster reúne a configuração comum às sessões (gravação, leitura, schema).
+func novoCluster(cfg ConfigCassandra) *gocql.ClusterConfig {
 	cluster := gocql.NewCluster(cfg.Hosts...)
 	cluster.Keyspace = cfg.Keyspace
 	cluster.Consistency = gocql.Quorum
@@ -34,12 +43,7 @@ func ConectarCassandra(cfg ConfigCassandra) (*gocql.Session, error) {
 	if cfg.Usuario != "" {
 		cluster.Authenticator = gocql.PasswordAuthenticator{Username: cfg.Usuario, Password: cfg.Senha}
 	}
-
-	sessao, err := cluster.CreateSession()
-	if err != nil {
-		return nil, fmt.Errorf("conectar no cassandra %v: %w", cfg.Hosts, err)
-	}
-	return sessao, nil
+	return cluster
 }
 
 // AuditoriaCassandra é o lado de ESCRITA da auditoria.
